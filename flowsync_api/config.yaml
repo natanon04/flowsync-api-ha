@@ -1,0 +1,40 @@
+name: FlowSync API
+description: Internal FastAPI service for FlowSync
+version: "0.3.0"
+slug: flowsync_api
+arch:
+  - amd64
+startup: application
+boot: manual
+init: false
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+options:
+  db_host: ""
+  db_port: 5432
+  db_name: flowsync
+  db_user: flowsync_api
+  db_password: ""
+  sensor_entity: ""
+  influx_host: ""
+  influx_measurement: ""
+  influx_read_user: ""
+  influx_read_password: ""
+  google_client_id: ""
+  bootstrap_admin_email: ""
+  control_helper: ""
+schema:
+  db_host: str
+  db_port: port
+  db_name: str
+  db_user: str
+  db_password: password
+  sensor_entity: str
+  influx_host: str
+  influx_measurement: str
+  influx_read_user: str
+  influx_read_password: password
+  google_client_id: str
+  bootstrap_admin_email: str
+  control_helper: str

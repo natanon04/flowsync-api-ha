@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlowSync · Google Login</title>
+<style>
+  body { font: 1rem system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+  textarea { width: 100%; margin: .5rem 0; }
+</style>
+<h1>ลงชื่อเข้าใช้ FlowSync</h1>
+<div id="google-button"></div>
+<p id="status" role="status">กำลังโหลด Google Login</p>
+<section id="session" hidden>
+  <label for="token">Bearer token สำหรับ Swagger</label>
+  <textarea id="token" readonly rows="2"></textarea>
+  <p><a href="docs">เปิด Swagger แล้ววาง token ใน Authorize</a></p>
+</section>
+<script>
+  const statusText = document.querySelector("#status");
+  async function signIn(result) {
+    statusText.textContent = "กำลังตรวจบัญชี";
+    document.querySelector("#session").hidden = true;
+    document.querySelector("#token").value = "";
+    try {
+      const response = await fetch("api/v1/auth/google", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id_token: result.credential})
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "เข้าสู่ระบบไม่สำเร็จ");
+      document.querySelector("#token").value = data.access_token;
+      document.querySelector("#session").hidden = false;
+      statusText.textContent = "เข้าสู่ระบบแล้ว (" + data.user.role + ")";
+    } catch (error) {
+      statusText.textContent = error.message;
+    }
+  }
+
+  async function initialize() {
+    try {
+      const response = await fetch("api/v1/auth/config");
+      const {google_client_id} = await response.json();
+      if (!google_client_id) throw new Error("กรอก Google Client ID ในการตั้งค่า add-on");
+      google.accounts.id.initialize({
+        client_id: google_client_id,
+        callback: signIn,
+        ux_mode: "popup"
+      });
+      google.accounts.id.renderButton(document.querySelector("#google-button"), {theme: "outline"});
+      statusText.textContent = "เลือกบัญชี Google ที่ได้รับเชิญ";
+    } catch (error) {
+      statusText.textContent = error.message;
+    }
+  }
+</script>
+<script src="https://accounts.google.com/gsi/client" async onload="initialize()"
+        onerror="statusText.textContent = 'โหลด Google Login ไม่สำเร็จ'"></script>
+</html>
