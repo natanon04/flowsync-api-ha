@@ -1,0 +1,35 @@
+name: Preserve FlowSync add-on options
+
+on:
+  pull_request:
+    paths:
+      - 'flowsync_api/config.yaml'
+      - 'scripts/check_options_compatibility.rb'
+      - '.github/workflows/check-options.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'flowsync_api/config.yaml'
+      - 'scripts/check_options_compatibility.rb'
+      - '.github/workflows/check-options.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare-options:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Verify compatibility with previous manifest
+        env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          baseline="$(mktemp)"
+          trap 'rm -f "$baseline"' EXIT
+          git show "$BASE_COMMIT:flowsync_api/config.yaml" > "$baseline"
+          ruby scripts/check_options_compatibility.rb "$baseline" flowsync_api/config.yaml

@@ -1,4 +1,6 @@
 import json
+import asyncio
+from contextlib import asynccontextmanager,suppress
 import logging
 import os
 import re
@@ -6,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from base64 import b64encode
 
@@ -21,15 +23,58 @@ from accounts import Admin, SignedIn, database, router as accounts_router
 from settings import read_options
 
 logger = logging.getLogger("uvicorn.error")
+@asynccontextmanager
+async def lifespan(app):
+    from backups import backup_loop
+    task=asyncio.create_task(backup_loop())
+    from notifications import push_loop
+    push_task=asyncio.create_task(push_loop())
+    from schedules import business_task_loop
+    business_task=asyncio.create_task(business_task_loop())
+    try:yield
+    finally:
+        task.cancel()
+        push_task.cancel()
+        business_task.cancel()
+        with suppress(asyncio.CancelledError):await task
+        with suppress(asyncio.CancelledError):await push_task
+        with suppress(asyncio.CancelledError):await business_task
+
 app = FastAPI(
     title="FlowSync API",
+    lifespan=lifespan,
     description="[Google Login](login) · นำ Bearer token ไปใช้กับปุ่ม Authorize",
-    version="0.3.0",
+    version="0.4.0",
     docs_url=None,
     redoc_url=None,
     servers=[{"url": "."}],
 )
+from fastapi.middleware.cors import CORSMiddleware
+allowed_origins=[origin.strip() for origin in os.getenv('FLOWSYNC_ALLOWED_ORIGINS','').split(',') if origin.strip()]
+app.add_middleware(CORSMiddleware,allow_origins=allowed_origins,allow_credentials=True,allow_methods=['GET','POST','PUT'],allow_headers=['Authorization','Content-Type','X-FlowSync-Reauth'])
 app.include_router(accounts_router)
+from business import router as business_router
+app.include_router(business_router)
+from conflicts import router as conflicts_router
+app.include_router(conflicts_router)
+from exports import router as exports_router
+app.include_router(exports_router)
+from readings import router as readings_router
+app.include_router(readings_router)
+from tank_monitor import router as tank_monitor_router
+app.include_router(tank_monitor_router)
+from filter_meter import router as filter_meter_router
+app.include_router(filter_meter_router)
+from inspections import router as inspection_router
+app.include_router(inspection_router)
+from evidence import router as evidence_router
+app.include_router(evidence_router)
+from backups import router as backup_router
+app.include_router(backup_router)
+from notifications import router as notification_router
+app.include_router(notification_router)
+from calibrations import router as calibration_router
+app.include_router(calibration_router)
 
 
 @app.get("/docs", include_in_schema=False)
@@ -51,8 +96,15 @@ def home(request: APIRequest):
 def health():
     try:
         options = read_options()
+        host = options.get("db_host")
+        if not isinstance(host, str) or not host.strip():
+            logger.warning("PostgreSQL health check skipped: db_host is not configured")
+            return JSONResponse(
+                status_code=503,
+                content={"api": "ok", "postgres": "unavailable", "reason": "db_host_missing"},
+            )
         with psycopg.connect(
-            host=options["db_host"],
+            host=host,
             port=options["db_port"],
             dbname=options["db_name"],
             user=options["db_user"],
@@ -93,6 +145,8 @@ def upstream_json(request, source):
 
 
 def ha_request(path, payload=None):
+    if payload is not None or (path!="states" and not re.fullmatch(r"states/[a-z_]+\.[a-z0-9_]+",path)):
+        raise HTTPException(423,"Home Assistant mutations are disabled in this development scope")
     token = os.getenv("SUPERVISOR_TOKEN")
     if not token:
         raise HTTPException(503, "Home Assistant Supervisor token unavailable")
@@ -105,6 +159,39 @@ def ha_request(path, payload=None):
         "Home Assistant",
     )
 
+
+def ha_pump_history(entity_id, start_at, end_at):
+    """Read only the history of a configured pump status binary sensor."""
+    from datetime import datetime
+
+    if not isinstance(entity_id, str) or not re.fullmatch(r'binary_sensor\.[a-z0-9_]+', entity_id):
+        raise HTTPException(422, 'A validated binary sensor binding is required')
+    if not isinstance(start_at, datetime) or not isinstance(end_at, datetime) or start_at.tzinfo is None or end_at.tzinfo is None or end_at <= start_at:
+        raise HTTPException(422, 'A valid time window is required')
+    token = os.getenv('SUPERVISOR_TOKEN')
+    if not token:
+        raise HTTPException(503, 'Home Assistant Supervisor token unavailable')
+    query = urlencode({
+        'filter_entity_id': entity_id,
+        'end_time': end_at.isoformat(),
+        'minimal_response': '1',
+        'no_attributes': '1',
+        'significant_changes_only': '0',
+    })
+    path = f'history/period/{quote(start_at.isoformat(), safe="")}?{query}'
+    return upstream_json(
+        Request(
+            f'http://supervisor/core/api/{path}',
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+        ),
+        'Home Assistant history',
+    )
+
+
+@app.get('/api/v1/admin/ha-entities',tags=['Read-only configuration'])
+def ha_entities(admin:Admin):
+    rows=ha_request('states')
+    return {'entities':[{'entity_id':row['entity_id'],'name':row.get('attributes',{}).get('friendly_name',row['entity_id']),'unit':row.get('attributes',{}).get('unit_of_measurement'),'state':row.get('state')} for row in rows if isinstance(row,dict) and str(row.get('entity_id','')).split('.')[0] in {'sensor','binary_sensor'}],'read_only':True}
 
 @app.get("/api/v1/overview", tags=["Sensors"])
 def overview(user: SignedIn):
@@ -195,50 +282,8 @@ class HelperCommand(BaseModel):
 
 @app.post("/api/v1/helpers/{entity_id}/commands", tags=["Helper control"])
 def send_helper_command(entity_id: str, command: HelperCommand, admin: Admin):
-    allowed = read_options().get("control_helper", "")
-    if not re.fullmatch(r"input_boolean\.flowsync_[a-z0-9_]+", allowed):
-        raise HTTPException(503, "Configure a dedicated input_boolean.flowsync_* helper")
-    if entity_id != allowed:
-        raise HTTPException(404, "Helper is not configured for FlowSync")
-    key = (admin["id"], command.request_id)
-    with database() as connection:
-        record = connection.execute(
-            """INSERT INTO flowsync_app.commands (user_id, request_id, entity_id, requested_state)
-               VALUES (%s, %s, %s, %s)
-               ON CONFLICT (user_id, request_id) DO NOTHING
-               RETURNING request_id, entity_id, requested_state, outcome, observed_state, created_at""",
-            (*key, entity_id, command.state),
-        ).fetchone()
-        if record is None:
-            record = connection.execute(
-                """SELECT request_id, entity_id, requested_state, outcome, observed_state, created_at
-                   FROM flowsync_app.commands WHERE user_id = %s AND request_id = %s""",
-                key,
-            ).fetchone()
-            if record["entity_id"] != entity_id or record["requested_state"] != command.state:
-                raise HTTPException(409, "Request ID was already used for a different command")
-            return record
+    raise HTTPException(423, "Real device commands are disabled in this development scope")
 
-    service = "turn_on" if command.state == "on" else "turn_off"
-    observed = None
-    try:
-        ha_request(f"services/input_boolean/{service}", {"entity_id": entity_id})
-        outcome = "accepted"
-    except HTTPException:
-        # The service might have executed before a response was lost.
-        outcome = "unconfirmed"
-    try:
-        observed = ha_request(f"states/{entity_id}").get("state")
-    except HTTPException:
-        logger.warning("Could not read the helper state after the command")
-
-    with database() as connection:
-        return connection.execute(
-            """UPDATE flowsync_app.commands SET outcome = %s, observed_state = %s
-               WHERE user_id = %s AND request_id = %s
-               RETURNING request_id, entity_id, requested_state, outcome, observed_state, created_at""",
-            (outcome, observed, *key),
-        ).fetchone()
 
 
 @app.get("/api/v1/admin/commands", tags=["Helper control"])

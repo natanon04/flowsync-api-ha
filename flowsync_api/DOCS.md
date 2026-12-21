@@ -1,10 +1,29 @@
 # ติดตั้งและทดสอบ FlowSync API
 
+> สำหรับการตรวจตามแผนปัจจุบัน พบ FlowSync API ติดตั้งและเริ่มทำงานบน HAOS แล้ว ให้ตรวจเวอร์ชันและ health ของ add-on เดิมผ่าน **Open Web UI** ก่อน การติดตั้งและ migration ด้านล่างเป็นงานแยกจากการตรวจอ่านอย่างเดียว ดู [หลักฐานล่าสุด](https://github.com/natanon04/flowsync-app/blob/main/docs/verification/HA_ENTITY_DISCOVERY_2026-12-18.md)
+
+## เก็บค่าตั้งเมื่ออัปเดตหรือลงใหม่
+
+- **อัปเดต:** เปิดหน้า Info ของ FlowSync API ตัวเดิมแล้วกด Update จาก repository เดิม คง slug `flowsync_api` และ schema ของ option เดิม ให้เลือกสร้าง backup ก่อนอัปเดตด้วย Home Assistant การสลับไปใช้ Local app หรือ repository URL อื่นอาจให้รหัสติดตั้งคนละตัว
+- **ถอนแล้วลงใหม่:** ทำ backup ที่รวม FlowSync API จากหน้า **Settings → System → Backups** ก่อนถอน ตรวจรายละเอียดของ backup ว่ามี FlowSync API และเก็บกุญแจกู้คืน จากนั้นใช้ **Restore** แล้วเลือกคืนเฉพาะ FlowSync API เพื่อคืนค่าตั้งที่บันทึกไว้ การกู้คืนอาจลงเวอร์ชันใน backup ก่อน แล้วจึง Update จาก repository เดิม
+- **ตรวจหลังทำ:** เปิด Configuration เพื่อตรวจ host/port/database/user และสถานะว่าช่องรหัสมีค่า จากนั้นเรียก `GET /healthz` ถ้าได้ 503 ให้ตรวจการเชื่อมต่อฐานก่อนทดสอบงานอื่น การทดสอบนี้ไม่ใช่การตรวจว่า backup ข้อมูลธุรกิจจาก PostgreSQL ใช้กู้ได้
+
+Supervisor เก็บค่าหน้า Configuration และรวมไว้ใน backup ของแอป จึงใช้การกู้คืนของ Home Assistant สำหรับการคืนค่าหลังถอนติดตั้ง เก็บ backup ที่มีรหัสฐานในที่ที่จำกัดสิทธิ์ ไม่คัดลอกไฟล์ options หรือรหัสผ่านลง Git
+
+ก่อนเตรียมรุ่นใหม่ให้ตรวจ manifest ที่เผยแพร่แล้วเทียบกับตัวเลือกในรุ่นที่จะส่ง จากราก repository นี้ โดยส่ง path ของ manifest รุ่นที่ติดตั้งอยู่เป็นอาร์กิวเมนต์แรก:
+
+```sh
+ruby scripts/check_options_compatibility.rb \
+  /path/to/installed-release/config.yaml \
+  flowsync_api/config.yaml
+```
+
+ใช้ manifest ของ **รุ่นที่ติดตั้งจริง** เป็นอาร์กิวเมนต์ตัวแรก และใช้ URL ของ repository เดิมเมื่อเตรียมเผยแพร่
+
 ## 1. เตรียม HAOS และ PostgreSQL
 
 - ตรวจ Backup ที่รวม Postgres 17 และเก็บรหัสของ `flowsync_api` กับ `flowsync_reader` ไว้ส่วนตัว
-- ใช้ pgAdmin การเชื่อมต่อผู้ดูแลเดิม เปิด Query Tool จากฐาน **flowsync** แล้วเปิด [migration_001.sql](migration_001.sql) และ Execute ทั้งไฟล์ ไฟล์จะหยุดหากเปิดจากฐานอื่น ตารางใหม่ใน schema `flowsync_app` เก็บสมาชิก เซสชัน และประวัติคำสั่ง PostgreSQL ให้บัญชี API สิทธิ์เฉพาะที่จำเป็นกับตารางเหล่านี้
-- สร้าง helper แบบ **Toggle** ใน **Settings → Devices & services → Helpers** ใช้ Entity ID เช่น `input_boolean.flowsync_test` สำหรับทดสอบ เลือก helper ใหม่ที่ไม่มี Automation ผูกอยู่
+- ใช้ pgAdmin การเชื่อมต่อผู้ดูแลเดิม เปิด Query Tool จากฐาน **flowsync** แล้วหลังยืนยัน backup และทดสอบกับฐานสำเนา ให้ผู้ดูแลเปิด [migration_001.sql](migration_001.sql) แล้ว [migration_002.sql](migration_002.sql) ตามลำดับบนฐาน `flowsync` ทั้งสองไฟล์ต้องรันแยกตามลำดับเพื่อเตรียมบัญชี เซสชัน และตารางงานของ API 0.4.0
 - ใน Google Auth Platform สร้าง OAuth client แบบ **Web application** แล้วตั้ง **Authorized JavaScript origins** เป็น origin HTTPS ของ Home Assistant ที่คุณใช้จริง เช่น `https://ha.example.com` โดยใช้เฉพาะ scheme และ host หาก Google consent อยู่ในโหมด Testing ให้เพิ่มบัญชีที่จะใช้เข้า Test users ระบบ FlowSync จะตรวจคำเชิญของตัวเองอีกชั้น
 
 ## 2. ติดตั้งจาก App Store
@@ -24,24 +43,12 @@
 | `influx_read_user`, `influx_read_password` | บัญชี InfluxDB แบบอ่านและรหัสของบัญชีนั้น |
 | `google_client_id` | Web Client ID จาก Google |
 | `bootstrap_admin_email` | อีเมล Gmail หรือ Google Workspace ของผู้ดูแลคนแรก ใช้ตอนฐานสมาชิกยังว่าง |
-| `control_helper` | Entity ID ของ Toggle helper ที่สร้าง เช่น `input_boolean.flowsync_test` |
+| `control_helper` | ค่าจากรุ่นเก่า เก็บไว้เพื่อเข้ากันได้กับการอัปเดต การควบคุมอุปกรณ์ยังปิดในรุ่นนี้ |
 
-## 3. ทดสอบผ่าน Swagger
+## 3. ตรวจแบบอ่านอย่างเดียวผ่าน Swagger
 
-1. เปิด **Open Web UI** จาก add-on บน origin HTTPS ที่ลงทะเบียนกับ Google แล้วคลิก **Google Login** ในคำอธิบาย Swagger เข้าด้วยบัญชีผู้ดูแล และคัดลอก FlowSync token ไปใส่ใน **Authorize** ใช้ค่า token อย่างเดียว เซสชันหมดอายุใน 8 ชั่วโมง
-2. เรียก **GET /api/v1/me** แล้วตรวจว่าได้บทบาท `admin` เรียก **GET /api/v1/overview** และเส้นทาง history แล้วเทียบกับ HA States และ Chronograf
-3. เรียก **POST /api/v1/admin/invitations** ด้วยอีเมลอีกบัญชีที่คุณใช้ทดสอบและบทบาท `member` ลงชื่อเข้าใช้บัญชีที่เชิญในโปรไฟล์เบราว์เซอร์แยก ตรวจว่าอ่านสถานะได้ ส่วน admin endpoints และการสั่ง helper ได้ HTTP 403
-4. กลับไป Swagger ของผู้ดูแล เปิด **POST /api/v1/helpers/{entity_id}/commands** ใส่ Entity ID ของ helper แล้วกรอก JSON ด้านล่าง ใช้ UUID ใหม่ทุกครั้งที่ตั้งใจส่งคำสั่งใหม่ หากส่งซ้ำเพื่อเช็กผลคำสั่งเดิม ให้ใช้ UUID เดิม
+1. จากหน้า **Open Web UI** เรียก **GET /healthz** คาด HTTP 200 และ `api: ok`, `postgres: ok` หาก PostgreSQL ยังไม่พร้อม ให้แก้การเชื่อมฐานในขอบเขตที่อนุญาตก่อน
+2. ใช้ **Google Login** จาก origin HTTPS ที่ลงทะเบียนกับ Google แล้วใส่ FlowSync session ใน **Authorize** ตรวจ **GET /api/v1/me** และ **GET /api/v1/overview** ด้วยบัญชีที่อนุญาต
+3. ตรวจ **GET /api/v1/business-summary** ข้อมูลที่ยังไม่มีจริงต้องแสดงว่าไม่ทราบ โดยเฉพาะปริมาณคงเหลือและวันหมดน้ำยาเมื่อไม่มีบันทึกผสมเต็มถังที่ยืนยันได้
 
-```json
-{
-  "state": "on",
-  "request_id": "7351adf1-43b5-4787-86e5-02a5d81be4bf",
-  "confirm": true
-}
-```
-
-5. ตรวจ `outcome` และ `observed_state` ในผลลัพธ์ แล้วเปิด **GET /api/v1/admin/commands** ดูผู้สั่งและเวลา หากผลเป็น `pending` หรือ `unconfirmed` ให้ตรวจสถานะ helper ก่อนส่งคำสั่งใหม่ ค่า `accepted` หมายถึง HA ตอบรับการเรียก service ส่วน `observed_state` คือสถานะที่อ่านได้หลังเรียก
-6. ใช้ **POST /api/v1/auth/logout** ปิดเซสชันทดสอบ ถ้าต้องหยุดทดลอง ให้ Stop เฉพาะ FlowSync API รุ่นใหม่
-
-ระหว่างทดสอบให้ใช้ Ingress ของ HA และเก็บไฟล์สำรองของค่าตั้งไว้ส่วนตัว ขั้นเผยแพร่ FlowSync API ผ่าน Tunnel และการเชื่อม Flutter เป็นงานติดตั้งลำดับถัดไป
+ใช้ Ingress ระหว่างตรวจรับ แอปยังปิดคำสั่งอุปกรณ์ไว้ การผ่าน health และการอ่านข้อมูลผ่าน Swagger ไม่ได้ยืนยันความพร้อมของปั๊มหรือการกู้ข้อมูลบ้านจริง

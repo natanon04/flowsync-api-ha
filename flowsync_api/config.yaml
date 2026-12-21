@@ -1,6 +1,6 @@
 name: FlowSync API
 description: Internal FastAPI service for FlowSync
-version: "0.3.0"
+version: "0.4.0"
 slug: flowsync_api
 arch:
   - amd64

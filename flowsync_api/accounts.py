@@ -1,6 +1,8 @@
 """FlowSync identities, invitations, and bearer sessions."""
 
 import hashlib
+import time
+import os
 import logging
 import re
 import secrets
@@ -8,12 +10,12 @@ from contextlib import contextmanager
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response, Header, Request as WebRequest
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.auth import exceptions as google_errors
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from psycopg.rows import dict_row
 
 from settings import read_options
@@ -58,7 +60,7 @@ class Invitation(BaseModel):
 
 class AccountUpdate(BaseModel):
     role: Role
-    active: bool
+    active: StrictBool
 
 
 class GoogleRequest(Request):
@@ -67,7 +69,7 @@ class GoogleRequest(Request):
         return super().__call__(*args, **kwargs)
 
 
-def google_identity(token, client_id):
+def google_identity(token, client_id, require_recent=False):
     try:
         claims = id_token.verify_oauth2_token(token, GoogleRequest(), client_id)
     except google_errors.TransportError:
@@ -84,6 +86,8 @@ def google_identity(token, client_id):
         or not (email.endswith("@gmail.com") or claims.get("hd"))
     ):
         raise HTTPException(403, "A verified Gmail or Google Workspace account is required")
+    if require_recent and (not isinstance(claims.get('iat'),(int,float)) or not 0<=time.time()-claims['iat']<=300):
+        raise HTTPException(403,'Fresh Google authentication required')
     return subject, email
 
 
@@ -91,15 +95,21 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def current_user(credentials: SessionCredentials):
-    if not credentials or len(credentials.credentials) > 128:
+def current_user(credentials: SessionCredentials, request: WebRequest):
+    token=credentials.credentials if credentials else request.cookies.get('__Host-flowsync_session')
+    if not credentials and token and request.method not in ('GET','HEAD','OPTIONS'):
+        origin=request.headers.get('origin','')
+        allowed=set(o.strip() for o in os.getenv('FLOWSYNC_ALLOWED_ORIGINS','').split(',') if o.strip())
+        allowed.add(f'{request.url.scheme}://{request.url.netloc}')
+        if origin not in allowed:raise HTTPException(403,'Cross-site session write rejected')
+    if not token or len(token) > 128:
         raise HTTPException(401, "FlowSync bearer token required", headers={"WWW-Authenticate": "Bearer"})
     with database() as connection:
         user = connection.execute(
             f"""SELECT u.id, u.email, u.role, u.active
                 FROM flowsync_app.sessions s JOIN flowsync_app.users u ON u.id = s.user_id
                 WHERE s.token_hash = %s AND s.expires_at > now() AND u.active""",
-            (token_hash(credentials.credentials),),
+            (token_hash(token),),
         ).fetchone()
     if user is None:
         raise HTTPException(401, "Invalid or expired FlowSync session", headers={"WWW-Authenticate": "Bearer"})
@@ -127,6 +137,8 @@ def google_login(body: GoogleLogin, response: Response):
         raise HTTPException(503, "Google Login is not configured")
     subject, email = google_identity(body.id_token, client_id)
     session = secrets.token_urlsafe(32)
+    duration=28800
+    policy_configured=False
     with database() as connection:
         # Serialize identity binding and the first-admin bootstrap.
         connection.execute("SELECT pg_advisory_xact_lock(60415001)")
@@ -156,24 +168,31 @@ def google_login(body: GoogleLogin, response: Response):
                 )
         if not user["active"]:
             raise HTTPException(403, "This account is disabled")
+        policy=connection.execute("SELECT value FROM flowsync_app.settings WHERE key='session_policy'").fetchone()
+        hours=policy['value'].get('maximum_hours') if policy else None
+        if isinstance(hours,(int,float)) and 0<hours<=8760:
+            duration=int(hours*3600);policy_configured=True
         connection.execute("DELETE FROM flowsync_app.sessions WHERE expires_at <= now()")
         connection.execute(
             """INSERT INTO flowsync_app.sessions (token_hash, user_id, expires_at)
-               VALUES (%s, %s, now() + interval '8 hours')""",
-            (token_hash(session), user["id"]),
+               VALUES (%s, %s, now() + %s * interval '1 second')""",
+            (token_hash(session), user["id"],duration),
         )
     response.headers["Cache-Control"] = "no-store"
+    response.set_cookie('__Host-flowsync_session',session,max_age=duration,secure=True,httponly=True,samesite='strict',path='/')
     user.pop("google_sub")
-    return {"access_token": session, "token_type": "Bearer", "expires_in": 28800, "user": user}
+    return {"access_token": session, "token_type": "Bearer", "expires_in": duration, "session_policy_configured":policy_configured, "user": user}
 
 
 @router.post("/auth/logout", status_code=204)
-def logout(user: SignedIn, credentials: SessionCredentials):
+def logout(user: SignedIn, credentials: SessionCredentials, request: WebRequest, response: Response):
     with database() as connection:
         connection.execute(
             "DELETE FROM flowsync_app.sessions WHERE token_hash = %s AND user_id = %s",
-            (token_hash(credentials.credentials), user["id"]),
+            (token_hash(credentials.credentials if credentials else request.cookies.get('__Host-flowsync_session','')), user["id"]),
         )
+
+    response.delete_cookie('__Host-flowsync_session',path='/',secure=True,httponly=True,samesite='strict')
 
 
 @router.get("/me")
@@ -190,8 +209,10 @@ def users(admin: Admin):
 
 
 @router.post("/admin/invitations", status_code=201)
-def invite(body: Invitation, admin: Admin):
+def invite(body: Invitation, admin: Admin, reauth: str = Header('', alias='X-FlowSync-Reauth')):
+    from business import require_reauth
     with database() as connection:
+        require_reauth(connection,admin,reauth)
         user = connection.execute(
             f"""INSERT INTO flowsync_app.users (email, role)
                 VALUES (%s, %s) ON CONFLICT (email) DO NOTHING
@@ -204,8 +225,10 @@ def invite(body: Invitation, admin: Admin):
 
 
 @router.put("/admin/users/{user_id}")
-def update_user(user_id: int, update: AccountUpdate, admin: Admin):
+def update_user(user_id: int, update: AccountUpdate, admin: Admin, reauth: str = Header('', alias='X-FlowSync-Reauth')):
+    from business import require_reauth
     with database() as connection:
+        require_reauth(connection,admin,reauth)
         connection.execute("SELECT pg_advisory_xact_lock(60415001)")
         actor = connection.execute(
             "SELECT role, active FROM flowsync_app.users WHERE id = %s", (admin["id"],)
