@@ -44,14 +44,13 @@ app = FastAPI(
     title="FlowSync API",
     lifespan=lifespan,
     description="[Google Login](login) · นำ Bearer token ไปใช้กับปุ่ม Authorize",
-    version="0.4.0",
+    version="0.4.1",
     docs_url=None,
     redoc_url=None,
     servers=[{"url": "."}],
 )
-from fastapi.middleware.cors import CORSMiddleware
-allowed_origins=[origin.strip() for origin in os.getenv('FLOWSYNC_ALLOWED_ORIGINS','').split(',') if origin.strip()]
-app.add_middleware(CORSMiddleware,allow_origins=allowed_origins,allow_credentials=True,allow_methods=['GET','POST','PUT'],allow_headers=['Authorization','Content-Type','X-FlowSync-Reauth'])
+from web_origins import install_browser_cors
+install_browser_cors(app)
 app.include_router(accounts_router)
 from business import router as business_router
 app.include_router(business_router)

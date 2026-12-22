@@ -74,7 +74,7 @@ def _restore_snapshot(db,snapshot):
                 maximum=db.execute(sql.SQL('SELECT max({}) AS maximum FROM {}').format(sql.Identifier(column),sql.Identifier('flowsync_app',table))).fetchone()['maximum']
                 if maximum is not None:db.execute('SELECT setval(%s,%s,true)',(sequence,maximum))
 
-def write_stream_snapshot(db,target,key):
+def write_stream_snapshot(db,target,key,*,push_key_path=None):
     if len(key)<32:raise ValueError('Backup key must have at least 32 bytes')
     db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     names=[r['table_name'] for r in db.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='flowsync_app' AND table_type='BASE TABLE' ORDER BY table_name").fetchall()]
@@ -91,8 +91,26 @@ def write_stream_snapshot(db,target,key):
                         line=(json.dumps(row,ensure_ascii=False,default=default_json)+'\n').encode()
                         output.write(line);digest.update(line);count+=1
             manifest['tables'][table]={'count':count,'sha256':digest.hexdigest()}
+        if push_key_path is not None:
+            try:
+                with open(push_key_path,'rb') as source:private=source.read(65537)
+            except FileNotFoundError:
+                manifest['push_key']={'status':'absent'}
+            else:
+                validate_push_key_bytes(private)
+                archive.writestr('secrets/push-vapid.pem',private)
+                manifest['push_key']={'status':'included','sha256':hashlib.sha256(private).hexdigest()}
         archive.writestr('manifest.json',json.dumps(manifest))
     return manifest
+
+def validate_push_key_bytes(private):
+    if len(private)>65536:raise ValueError('Invalid push key in backup')
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from notifications import public_vapid_key
+    try:public_vapid_key(serialization.load_pem_private_key(private,password=None))
+    except (ValueError,TypeError,UnsupportedAlgorithm):raise ValueError('Invalid push key in backup') from None
+
 
 def verify_stream_snapshot(source,key):
     with pyzipper.AESZipFile(source) as archive:
@@ -105,7 +123,32 @@ def verify_stream_snapshot(source,key):
                 for line in stream:
                     json.loads(line);digest.update(line);count+=1
             if count!=expected['count'] or digest.hexdigest()!=expected['sha256']:raise ValueError('Backup manifest mismatch')
+        push=manifest.get('push_key')
+        if push is not None:
+            if not isinstance(push,dict) or push.get('status') not in ('absent','included'):raise ValueError('Invalid push key manifest')
+            if push['status']=='included':
+                info=archive.getinfo('secrets/push-vapid.pem')
+                if info.file_size>65536:raise ValueError('Invalid push key in backup')
+                private=archive.read(info)
+                validate_push_key_bytes(private)
+                if hashlib.sha256(private).hexdigest()!=push.get('sha256'):raise ValueError('Push key backup mismatch')
     return manifest
+
+
+def restore_push_key(source,key,target):
+    """Restore only to a new explicit path; never replace an existing key."""
+    manifest=verify_stream_snapshot(source,key)
+    if manifest.get('push_key',{}).get('status')!='included':raise ValueError('Backup has no push key')
+    with pyzipper.AESZipFile(source) as archive:
+        archive.setpassword(key)
+        info=archive.getinfo('secrets/push-vapid.pem')
+        if info.file_size>65536:raise ValueError('Invalid push key in backup')
+        private=archive.read(info)
+    validate_push_key_bytes(private)
+    if hashlib.sha256(private).hexdigest()!=manifest['push_key']['sha256']:raise ValueError('Push key backup mismatch')
+    descriptor=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0),0o600)
+    with os.fdopen(descriptor,'wb') as output:
+        output.write(private);output.flush();os.fsync(output.fileno())
 
 def restore_stream_snapshot(db,source,key):
     manifest=verify_stream_snapshot(source,key)
@@ -143,7 +186,8 @@ def _perform_backup():
     temporary=directory/(filename+'.partial')
     try:
         with os.fdopen(os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as out:
-            with database() as db:write_stream_snapshot(db,out,key)
+            from notifications import push_settings
+            with database() as db:write_stream_snapshot(db,out,key,push_key_path=push_settings()['private_key_file'])
             out.flush();os.fsync(out.fileno())
         # Verify bytes read back from the destination, before promoting or pruning.
         verify_stream_snapshot(temporary,key)

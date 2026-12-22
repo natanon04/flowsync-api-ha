@@ -2,7 +2,6 @@
 
 import hashlib
 import time
-import os
 import logging
 import re
 import secrets
@@ -19,6 +18,7 @@ from pydantic import BaseModel, Field, StrictBool
 from psycopg.rows import dict_row
 
 from settings import read_options
+from web_origins import configured_origins
 
 router = APIRouter(prefix="/api/v1", tags=["Accounts"])
 logger = logging.getLogger("uvicorn.error")
@@ -99,7 +99,7 @@ def current_user(credentials: SessionCredentials, request: WebRequest):
     token=credentials.credentials if credentials else request.cookies.get('__Host-flowsync_session')
     if not credentials and token and request.method not in ('GET','HEAD','OPTIONS'):
         origin=request.headers.get('origin','')
-        allowed=set(o.strip() for o in os.getenv('FLOWSYNC_ALLOWED_ORIGINS','').split(',') if o.strip())
+        allowed=set(configured_origins())
         allowed.add(f'{request.url.scheme}://{request.url.netloc}')
         if origin not in allowed:raise HTTPException(403,'Cross-site session write rejected')
     if not token or len(token) > 128:
