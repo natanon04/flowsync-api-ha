@@ -45,8 +45,10 @@ def validate_subscription(subscription):
             raise ValueError('Unsupported push provider endpoint')
     except (TypeError, ValueError):
         raise ValueError('Unsupported push provider endpoint') from None
+    keys=subscription.get('keys')
+    if not isinstance(keys,dict):raise ValueError('Invalid subscription keys')
     for key,expected in [('p256dh',65),('auth',16)]:
-        value=subscription.get('keys',{}).get(key,'')
+        value=keys.get(key,'')
         try:data=base64.urlsafe_b64decode(value+'='*((4-len(value)%4)%4))
         except (ValueError,TypeError):raise ValueError('Invalid subscription key') from None
         if len(data)!=expected:raise ValueError('Invalid subscription key length')
