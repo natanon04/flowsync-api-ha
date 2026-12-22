@@ -1,6 +1,6 @@
 name: FlowSync API
 description: Internal FastAPI service for FlowSync
-version: "0.4.0"
+version: "0.4.1"
 slug: flowsync_api
 arch:
   - amd64
@@ -24,6 +24,10 @@ options:
   google_client_id: ""
   bootstrap_admin_email: ""
   control_helper: ""
+  web_allowed_origins: ""
+  push_public_key: ""
+  push_subject: ""
+  push_enabled: false
 schema:
   db_host: str
   db_port: port
@@ -38,3 +42,7 @@ schema:
   google_client_id: str
   bootstrap_admin_email: str
   control_helper: str
+  web_allowed_origins: str
+  push_public_key: str
+  push_subject: str
+  push_enabled: bool

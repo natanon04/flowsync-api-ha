@@ -7,14 +7,18 @@ import hashlib
 import json
 import os
 import re
+from pathlib import Path
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
 from uuid import uuid4,UUID
 from fastapi import APIRouter,HTTPException
 from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
-from accounts import SignedIn,database
+from cryptography.exceptions import UnsupportedAlgorithm
+from accounts import Admin,SignedIn,database
+from settings import read_options
 router=APIRouter(prefix='/api/v1',tags=['Notifications'])
+PUSH_WORKER_RUNNING=False
 THAI=timezone(timedelta(hours=7))
 IMMEDIATE={'opened','closed','expanded','conflict','recovered','checked','checked_pending_recovery','mismatch','snooze_ended','backup_warning','backup_recovered','recheck_required'}
 
@@ -31,23 +35,150 @@ def delivery_policy(kind,prefs,snooze_until,now,*,category=None):
     return 'send'
 
 def validate_subscription(subscription):
-    endpoint=subscription.get('endpoint','');url=urlparse(endpoint)
-    allowed={'fcm.googleapis.com','updates.push.services.mozilla.com','push.services.mozilla.com','web.push.apple.com'}
-    if url.scheme!='https' or url.hostname not in allowed or url.port not in (None,443) or url.username or url.password:raise ValueError('Unsupported push provider endpoint')
+    endpoint=subscription.get('endpoint','')
+    try:
+        url=urlparse(endpoint)
+        host=url.hostname or ''
+        allowed={'fcm.googleapis.com','updates.push.services.mozilla.com','push.services.mozilla.com'}
+        apple = bool(re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+push\.apple\.com',host))
+        if url.scheme!='https' or (host not in allowed and not apple) or url.port not in (None,443) or url.username or url.password:
+            raise ValueError('Unsupported push provider endpoint')
+    except (TypeError, ValueError):
+        raise ValueError('Unsupported push provider endpoint') from None
+    keys=subscription.get('keys')
+    if not isinstance(keys,dict):raise ValueError('Invalid subscription keys')
     for key,expected in [('p256dh',65),('auth',16)]:
-        value=subscription.get('keys',{}).get(key,'')
+        value=keys.get(key,'')
         try:data=base64.urlsafe_b64decode(value+'='*((4-len(value)%4)%4))
         except (ValueError,TypeError):raise ValueError('Invalid subscription key') from None
         if len(data)!=expected:raise ValueError('Invalid subscription key length')
     return endpoint
 
+def push_settings():
+    # Supervisor options are non-secret; the private key stays in /data.
+    try:
+        options = read_options()
+        if not isinstance(options, dict): options = {}
+    except HTTPException:
+        options = {}
+    public_override = os.getenv('FLOWSYNC_VAPID_PUBLIC_KEY')
+    public = public_override if public_override is not None else options.get('push_public_key', '')
+    subject = os.getenv('FLOWSYNC_VAPID_SUBJECT', options.get('push_subject', ''))
+    key_file = os.getenv('FLOWSYNC_VAPID_PRIVATE_KEY_FILE', '/data/flowsync-vapid-private.pem')
+    if public_override is None and not public:
+        try:public=read_vapid_public_key(key_file)
+        except (OSError,ValueError,TypeError,UnsupportedAlgorithm):public=''
+    enabled_override = os.getenv('FLOWSYNC_PUSH_ENABLED')
+    enabled = (enabled_override == 'true') if enabled_override is not None else options.get('push_enabled') is True
+    return {'public_key': public if isinstance(public, str) else '',
+            'subject': subject if isinstance(subject, str) else '',
+            'private_key_file': key_file, 'enabled': enabled}
+
+
+def public_vapid_key(private):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(private.curve, ec.SECP256R1):
+        raise ValueError('Invalid VAPID private key')
+    public=private.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
+    return base64.urlsafe_b64encode(public).rstrip(b'=').decode('ascii')
+
+
+def read_vapid_public_key(path):
+    from cryptography.hazmat.primitives import serialization
+    with open(path, 'rb') as key_file:
+        pem=key_file.read(65537)
+    if len(pem)>65536:raise ValueError('Invalid VAPID private key')
+    return public_vapid_key(serialization.load_pem_private_key(pem,password=None))
+
+
+@router.get('/admin/push/key')
+def admin_push_key(admin:Admin):
+    try:
+        public=read_vapid_public_key(push_settings()['private_key_file'])
+    except FileNotFoundError:
+        public=None
+    except (OSError,ValueError,TypeError,UnsupportedAlgorithm):
+        raise HTTPException(409,'Existing push key cannot be read; administrator review required') from None
+    with database() as db:
+        existing=db.execute('SELECT 1 FROM flowsync_app.push_subscriptions LIMIT 1').fetchone() is not None
+    return {'public_key':public,'recovery_required':public is None and existing}
+
+
+class PushKeyInitialize(BaseModel):reauth_token:str
+
+@router.post('/admin/push/key',status_code=201)
+def initialize_push_key(body:PushKeyInitialize,admin:Admin):
+    from business import audit,require_reauth
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    with database() as db:
+        require_reauth(db,admin,body.reauth_token)
+        db.execute('SELECT pg_advisory_xact_lock(60415003)')
+        if PUSH_WORKER_RUNNING or push_settings()['enabled']:
+            raise HTTPException(409,'Turn off the push worker before initializing its key')
+        if db.execute('SELECT 1 FROM flowsync_app.push_subscriptions LIMIT 1').fetchone():
+            raise HTTPException(409,'Existing subscriptions require recovery of the original push key')
+        private=ec.generate_private_key(ec.SECP256R1())
+        pem=private.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
+        path=push_settings()['private_key_file']
+        try:
+            descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0),0o600)
+        except FileExistsError:
+            raise HTTPException(409,'A push key already exists and will not be replaced') from None
+        except OSError:
+            raise HTTPException(503,'Cannot create private push key') from None
+        try:
+            with os.fdopen(descriptor,'wb') as key_file:
+                key_file.write(pem)
+                key_file.flush()
+                os.fsync(key_file.fileno())
+        except OSError:
+            # A partially written key is deliberately left in place to prevent
+            # accidental replacement; administrator review is required.
+            raise HTTPException(503,'Cannot finish private push key; administrator review required') from None
+        public=public_vapid_key(private)
+        audit(db,admin,None,'push_key_initialized',None,{'created':True})
+    return {'public_key':public,'worker_enabled':push_settings()['enabled'],'delivery_verified':False}
+
+
 def push_configured():
-    return bool(os.getenv('FLOWSYNC_VAPID_PUBLIC_KEY') and os.getenv('FLOWSYNC_VAPID_PRIVATE_KEY_FILE') and os.getenv('FLOWSYNC_VAPID_SUBJECT'))
+    config = push_settings()
+    try:
+        subject = config['subject'].strip()
+        uri = urlparse(subject)
+        if uri.scheme == 'mailto':
+            if uri.netloc or uri.query or uri.fragment or not re.fullmatch(r'[^\s@]+@[^\s@]+', uri.path):
+                return False
+        elif uri.scheme == 'https':
+            if not uri.hostname or uri.username or uri.password or uri.port not in (None, 443):
+                return False
+        else:
+            return False
+        encoded = config['public_key'].strip()
+        if not re.fullmatch(r'[A-Za-z0-9_-]+={0,2}', encoded):
+            return False
+        public = base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True)
+        path = Path(config['private_key_file'])
+        with path.open('rb') as key_file:
+            pem = key_file.read(65537)
+        if len(pem) > 65536:
+            return False
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        private = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(private.curve, ec.SECP256R1):
+            return False
+        expected = private.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        return public == expected
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm):
+        return False
 
 @router.get('/push/config')
 def push_config(user:SignedIn):
     with database() as db:count=db.execute('SELECT count(*) AS count FROM flowsync_app.push_subscriptions WHERE user_id=%s AND active',(user['id'],)).fetchone()['count']
-    return {'configured':push_configured(),'public_key':os.getenv('FLOWSYNC_VAPID_PUBLIC_KEY') if push_configured() else None,'active_subscriptions':count,'worker_enabled':os.getenv('FLOWSYNC_PUSH_ENABLED')=='true','device_delivery_verified':False}
+    config=push_settings();configured=push_configured()
+    return {'configured':configured,'public_key':config['public_key'] if configured else None,'active_subscriptions':count,'worker_enabled':config['enabled'],'worker_running':PUSH_WORKER_RUNNING,'device_delivery_verified':False}
 
 class SubscriptionInput(BaseModel):subscription:dict
 @router.post('/push/subscriptions')
@@ -189,16 +320,31 @@ def recover_legacy_digest_sources(db,event):
     if len(rows)!=count or {str(row['incident_id']) for row in rows}!=set(links):return None
     return [str(row['id']) for row in rows]
 
+def send_web_push(**kwargs):
+    """Send only to a validated provider and never follow HTTP redirects."""
+    import requests
+    from pywebpush import webpush
+
+    validate_subscription(kwargs['subscription_info'])
+
+    class NoRedirectSession(requests.Session):
+        def request(self, method, url, **options):
+            options['allow_redirects'] = False
+            return super().request(method, url, **options)
+
+    with NoRedirectSession() as session:
+        return webpush(requests_session=session, **kwargs)
+
+
 def deliver_pending(sender=None):
     if not push_configured():return
-    if sender is None:
-        from pywebpush import webpush
-        sender=webpush
+    config=push_settings()
+    if sender is None:sender=send_web_push
     with database() as db:
         db.execute('SELECT pg_advisory_xact_lock(60415002)')
         now=datetime.now(timezone.utc);enqueue_reminders(db,now);digest_due_routines(db,now)
         events=db.execute("""SELECT n.* FROM flowsync_app.notification_outbox n JOIN flowsync_app.users u ON u.id=n.recipient_id
-            WHERE n.status IN ('pending','no_subscription','deferred','partial') AND u.active AND n.next_attempt_at<=%s
+            WHERE n.status IN ('pending','no_subscription','deferred','partial','retrying') AND u.active AND n.next_attempt_at<=%s
             AND EXISTS(SELECT 1 FROM flowsync_app.push_subscriptions s WHERE s.user_id=n.recipient_id AND s.active)
             ORDER BY CASE WHEN n.kind IN ('closed','expanded','conflict','mismatch') THEN 0 ELSE 1 END,n.created_at DESC LIMIT 100""",(now,)).fetchall()
         for event in events:
@@ -301,21 +447,27 @@ def deliver_pending(sender=None):
                 if previous and previous['attempts']>=3:continue
                 state='error';attempt=(previous['attempts'] if previous else 0)+1
                 try:
-                    sender(subscription_info=sub['subscription'],data=json.dumps({'title':'FlowSync · อัปเดตเหตุระบบน้ำ','body':body,'incident_id':str(event['incident_id']),'notification_id':str(event['id']),'kind':event['kind']},ensure_ascii=False),vapid_private_key=os.getenv('FLOWSYNC_VAPID_PRIVATE_KEY_FILE'),vapid_claims={'sub':os.getenv('FLOWSYNC_VAPID_SUBJECT')},ttl=3600,timeout=10)
+                    sender(subscription_info=sub['subscription'],data=json.dumps({'title':'FlowSync · อัปเดตเหตุระบบน้ำ','body':body,'incident_id':str(event['incident_id']),'notification_id':str(event['id']),'kind':event['kind']},ensure_ascii=False),vapid_private_key=config['private_key_file'],vapid_claims={'sub':config['subject']},ttl=3600,timeout=10)
                     state='provider_accepted';accepted+=1
                 except Exception as e:
                     if getattr(e,'status_code',None) in (404,410):
                         db.execute('UPDATE flowsync_app.push_subscriptions SET active=false WHERE id=%s',(sub['id'],));state='expired';expired+=1
                     elif attempt<3:retry=True
                 db.execute('INSERT INTO flowsync_app.notification_deliveries(notification_id,subscription_id,status,attempts) VALUES(%s,%s,%s,1) ON CONFLICT(notification_id,subscription_id) DO UPDATE SET status=excluded.status,attempts=flowsync_app.notification_deliveries.attempts+1,updated_at=now()',(event['id'],sub['id'],state))
-            result='no_subscription' if expired==len(subscriptions) else 'provider_accepted' if accepted==len(subscriptions) else 'partial' if retry else 'partial_failed' if accepted else 'failed'
+            any_expired=db.execute("SELECT 1 FROM flowsync_app.notification_deliveries WHERE notification_id=%s AND status='expired' LIMIT 1",(event['id'],)).fetchone() is not None
+            result='no_subscription' if expired==len(subscriptions) else 'provider_accepted' if accepted==len(subscriptions) and not any_expired else ('partial' if accepted else 'retrying') if retry else 'partial_failed' if accepted else 'failed'
             db.execute('UPDATE flowsync_app.notification_outbox SET status=%s,next_attempt_at=%s WHERE id=%s',(result,now+timedelta(seconds=60),event['id']))
 
 async def push_loop():
-    if os.getenv('FLOWSYNC_PUSH_ENABLED')!='true':return
-    while True:
-        try:await asyncio.to_thread(deliver_pending)
-        except Exception as e:
-            import logging
-            logging.getLogger('uvicorn.error').warning('Push delivery unavailable (%s)',type(e).__name__)
-        await asyncio.sleep(15)
+    global PUSH_WORKER_RUNNING
+    if not push_settings()['enabled']:return
+    PUSH_WORKER_RUNNING=True
+    try:
+        while True:
+            try:await asyncio.to_thread(deliver_pending)
+            except Exception as e:
+                import logging
+                logging.getLogger('uvicorn.error').warning('Push delivery unavailable (%s)',type(e).__name__)
+            await asyncio.sleep(15)
+    finally:
+        PUSH_WORKER_RUNNING=False
