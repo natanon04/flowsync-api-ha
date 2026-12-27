@@ -14,6 +14,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from accounts import Admin,database
 from business import require_reauth
+from settings import on_network_storage,storage_settings
 router=APIRouter(prefix='/api/v1',tags=['Encrypted backup'])
 
 def default_json(v):
@@ -163,24 +164,27 @@ def restore_stream_snapshot(db,source,key):
     return manifest
 
 def configured_key():
-    encoded=os.getenv('FLOWSYNC_BACKUP_KEY_B64','')
+    settings=storage_settings();encoded=settings['backup_key_b64']
     try:
         key=base64.b64decode(encoded,validate=True)
-        export_encoded=os.getenv('FLOWSYNC_EXPORT_KEY_B64','')
+        export_encoded=settings['export_key_b64']
         export_key=base64.b64decode(export_encoded,validate=True) if export_encoded else None
         if len(key)<32 or key==export_key:raise ValueError()
         return key
     except ValueError:raise HTTPException(503,'Separate backup key and offline recovery copy are required') from None
 
 def _perform_backup():
-    target=os.getenv('FLOWSYNC_BACKUP_DIR')
+    settings=storage_settings();target=settings['backup_dir']
     if not target:raise HTTPException(503,'Off-machine backup directory is not configured')
     key=configured_key()
     try:
-        configured_count=os.getenv('FLOWSYNC_BACKUP_KEEP_COUNT')
+        configured_count=settings['backup_keep_count']
         keep=int(configured_count) if configured_count else None
         if keep is not None and keep<=0:raise ValueError()
     except ValueError:raise HTTPException(503,'Backup retention count must be a positive integer') from None
+    # Before mkdir: a disconnected share must not become a folder on the HAOS disk.
+    if settings['network_storage_required'] and not on_network_storage(target):
+        raise HTTPException(503,'Backup directory is not on connected network storage')
     directory=Path(target);directory.mkdir(parents=True,exist_ok=True)
     filename='flowsync-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+str(uuid4())+'.zip'
     temporary=directory/(filename+'.partial')
@@ -222,9 +226,10 @@ def perform_backup():
     return status
 
 def file_backup_status():
-    target=os.getenv('FLOWSYNC_BACKUP_DIR')
+    settings=storage_settings();target=settings['backup_dir']
     if not target:return {'configured':False,'status':'not_configured','rpo_verified':False,'rto_verified':False}
     try:
+        if settings['network_storage_required'] and not on_network_storage(target):raise OSError('Backup storage disconnected')
         status=json.loads((Path(target)/'status.json').read_text())
         filename=status['filename']
         if not isinstance(filename,str) or Path(filename).name!=filename or not filename.startswith('flowsync-') or not filename.endswith('.zip'):
@@ -257,7 +262,7 @@ def backup_now(body:BackupAction,admin:Admin):
 async def backup_loop():
     """Opt-in scheduler. Disabled until deployment explicitly provides an interval."""
     import asyncio,logging
-    interval=os.getenv('FLOWSYNC_BACKUP_INTERVAL_SECONDS')
+    interval=storage_settings()['backup_interval_seconds']
     if not interval:return
     try:
         seconds=int(interval)

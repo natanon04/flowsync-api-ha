@@ -20,6 +20,7 @@ import pyzipper
 from accounts import SignedIn, database
 from business import require_reauth
 from policies import timestamp
+from settings import storage_settings
 
 router = APIRouter(prefix='/api/v1', tags=['Exports'])
 THAI = timezone(timedelta(hours=7))
@@ -325,10 +326,11 @@ def export(body: ExportRequest, user: SignedIn):
             password = None
             if user['role'] == 'admin':
                 require_reauth(db, user, body.reauth_token or '')
-                encoded = os.getenv('FLOWSYNC_EXPORT_KEY_B64', '')
+                storage = storage_settings()
+                encoded = storage['export_key_b64']
                 try:
                     password = base64.b64decode(encoded, validate=True)
-                    backup_encoded = os.getenv('FLOWSYNC_BACKUP_KEY_B64', '')
+                    backup_encoded = storage['backup_key_b64']
                     backup_key = base64.b64decode(backup_encoded, validate=True) if backup_encoded else None
                     if len(password) < 32 or (backup_key is not None and hmac.compare_digest(password, backup_key)):
                         raise ValueError()

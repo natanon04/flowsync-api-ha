@@ -1,3 +1,12 @@
+# FlowSync API 0.5.0 — local review candidate
+
+- Adds options for encrypted backups and the administrator export key. All are off by default and existing options are unchanged.
+- Accepts a backup folder only while it is on connected SMB/NFS storage. A disconnected share is reported as a failure and never replaced by a folder on the Home Assistant disk.
+- Maps the Home Assistant `share` folder with write access for that purpose.
+- No database migration. Device commands stay disabled.
+
+Tested with fixtures on PostgreSQL 17 and 18. Real network storage on HAOS and a full restore still require validation.
+
 # FlowSync API 0.4.1 — local review candidate
 
 - Adds an opt-in HTTPS origin allowlist for browser access and keeps existing add-on options compatible.

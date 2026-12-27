@@ -1,6 +1,6 @@
 name: FlowSync API
 description: Internal FastAPI service for FlowSync
-version: "0.4.1"
+version: "0.5.0"
 slug: flowsync_api
 arch:
   - amd64
@@ -10,6 +10,9 @@ init: false
 homeassistant_api: true
 ingress: true
 ingress_port: 8099
+map:
+  - type: share
+    read_only: false
 options:
   db_host: ""
   db_port: 5432
@@ -28,6 +31,11 @@ options:
   push_public_key: ""
   push_subject: ""
   push_enabled: false
+  backup_dir: ""
+  backup_key_b64: ""
+  backup_interval_seconds: 0
+  backup_keep_count: 0
+  export_key_b64: ""
 schema:
   db_host: str
   db_port: port
@@ -46,3 +54,8 @@ schema:
   push_public_key: str
   push_subject: str
   push_enabled: bool
+  backup_dir: str
+  backup_key_b64: password
+  backup_interval_seconds: int(0,86400)
+  backup_keep_count: int(0,10000)
+  export_key_b64: password
