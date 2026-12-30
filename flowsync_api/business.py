@@ -444,7 +444,7 @@ def summary(user:SignedIn):
 
 @router.put('/settings/{key}')
 def set_setting(key:str,body:SettingInput,admin:Admin):
-    allowed={'instrument','thresholds','schedules','recipes','filters','notifications','retention','backup','bindings','calibration','session_policy','stock_policy'}
+    allowed={'instrument','thresholds','schedules','recipes','filters','notifications','retention','backup','bindings','calibration','session_policy','stock_policy','device_control'}
     if key not in allowed: raise HTTPException(422,'Unknown setting')
     def contains_secret(value):
         if isinstance(value,dict):return any(any(word in str(k).lower() for word in ('password','secret','token','private_key','encryption_key')) or contains_secret(v) for k,v in value.items())
@@ -486,10 +486,6 @@ def set_setting(key:str,body:SettingInput,admin:Admin):
             from inspections import ensure_round
             for group in ('tank2000','outlets'):ensure_round(db,admin,group,trigger='recipe:'+body.value['_version']+':'+group,reason='เปลี่ยนสูตรผสมสาร')
     return {'key':key,'value':body.value}
-
-@router.post('/device-commands')
-def device_commands(user:SignedIn):
-    raise HTTPException(423,'คำสั่งอุปกรณ์จริงยังไม่อยู่ในขอบเขตที่อนุญาต')
 
 class HandoverInput(BaseModel):
     on_site_confirmed:StrictBool

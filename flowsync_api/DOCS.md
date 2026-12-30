@@ -53,6 +53,13 @@ ruby scripts/check_options_compatibility.rb \
 
 ตัวเลือก `web_allowed_origins` เป็นเพียงรายชื่อ origin สำหรับ CORS และตรวจ origin ของคำขอเขียนที่ใช้ cookie ไม่ได้เปิดพอร์ต สร้าง HTTPS หรือทำให้แอปเข้าถึง API ได้เอง ใช้เฉพาะโดเมนที่ควบคุมและจำเป็นจริง รายการที่รูปแบบไม่ถูกต้องจะถูกข้าม และการเปลี่ยนค่าต้อง Restart ก่อน CORS ใช้ค่าใหม่ ส่วน cookie `SameSite=Strict` และข้อจำกัดของเบราว์เซอร์อาจทำให้เว็บข้าม site ใช้ session cookie ไม่ได้ ต้องทดสอบรูปแบบโดเมนและการล็อกอินจริงก่อนใช้งาน
 
+### อัปเดตเป็น 0.6.0
+
+1. ทำ backup ที่รวม FlowSync API และ Postgres
+2. รัน [migration_003.sql](migration_003.sql) บนฐาน `flowsync` ด้วยบัญชีผู้ดูแลใน pgAdmin (รันได้ขณะ 0.4.1 ยังทำงาน และรันซ้ำได้)
+3. กด Update แล้วตรวจ `GET /healthz`
+4. คง `device_control_enabled` เป็น `false` การสั่งอุปกรณ์ยังไม่เคยทดสอบกับของจริง
+
 ### สำรองและส่งออกแบบเข้ารหัส (ตั้งแต่ 0.5.0 ปิดอยู่เป็นค่าเริ่มต้น)
 
 1. ใน HA เปิด **Settings → System → Storage → Add network storage** เลือกการใช้งานแบบ **Share** แล้วต่อ NAS จะได้โฟลเดอร์ `/share/<ชื่อ>`

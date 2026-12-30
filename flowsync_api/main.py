@@ -44,7 +44,7 @@ app = FastAPI(
     title="FlowSync API",
     lifespan=lifespan,
     description="[Google Login](login) · นำ Bearer token ไปใช้กับปุ่ม Authorize",
-    version="0.5.0",
+    version="0.6.0",
     docs_url=None,
     redoc_url=None,
     servers=[{"url": "."}],
@@ -74,6 +74,8 @@ from notifications import router as notification_router
 app.include_router(notification_router)
 from calibrations import router as calibration_router
 app.include_router(calibration_router)
+from device_commands import router as device_command_router
+app.include_router(device_command_router)
 
 
 @app.get("/docs", include_in_schema=False)

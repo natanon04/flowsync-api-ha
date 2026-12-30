@@ -361,6 +361,13 @@ def export(body: ExportRequest, user: SignedIn):
             def commands():
                 for command in _db_rows(db, command_sql, (user['id'],) if user['role']!='admin' else ()):
                     yield {'id': f"command:{command['user_id']}:{command['request_id']}", 'kind': 'command', 'user_id': command['user_id'], 'actual_at': command['created_at'], 'payload': {**command, 'physical_result': 'not_confirmed_by_this_legacy_record'}}
+            has_device_commands = db.execute("SELECT to_regclass('flowsync_app.device_commands') AS found").fetchone()['found']
+            def device_commands():
+                if not has_device_commands:
+                    return
+                sql = 'SELECT * FROM flowsync_app.device_commands' + (' WHERE user_id=%s' if member else '')
+                for command in _db_rows(db, sql, (user['id'],) if member else ()):
+                    yield {'id': 'device_command:' + str(command['id']), 'kind': 'device_command', 'user_id': command['user_id'], 'actual_at': command['created_at'], 'payload': {**command, 'physical_result': 'not_confirmed_by_switch_state'}}
             event_sql = 'SELECT * FROM flowsync_app.notification_outbox' + (' WHERE recipient_id=%s' if user['role'] != 'admin' else '')
             def notifications():
                 for event in _db_rows(db, event_sql, (user['id'],) if user['role'] != 'admin' else ()):
@@ -369,7 +376,7 @@ def export(body: ExportRequest, user: SignedIn):
             def calibration_rates():
                 for rate in _db_rows(db, rates_sql, (user['id'],) if member else ()):
                     yield {'id': 'rate:' + str(rate['id']), 'kind': 'calibration_rate', 'user_id': rate['approved_by'], 'actual_at': rate['approved_at'], 'payload': {**rate, 'links': [str(rate['record_id'])]}}
-            extras = (row for source in (recipe_versions(), inspection_rounds(), stock_movements(), commands(), notifications(), calibration_rates()) for row in source)
+            extras = (row for source in (recipe_versions(), inspection_rounds(), stock_movements(), commands(), device_commands(), notifications(), calibration_rates()) for row in source)
             audit_sql = 'SELECT * FROM flowsync_app.audit'
             audit_params = ()
             if member:

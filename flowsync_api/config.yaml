@@ -1,6 +1,6 @@
 name: FlowSync API
 description: Internal FastAPI service for FlowSync
-version: "0.5.0"
+version: "0.6.0"
 slug: flowsync_api
 arch:
   - amd64
@@ -36,6 +36,7 @@ options:
   backup_interval_seconds: 0
   backup_keep_count: 0
   export_key_b64: ""
+  device_control_enabled: false
 schema:
   db_host: str
   db_port: port
@@ -59,3 +60,4 @@ schema:
   backup_interval_seconds: int(0,86400)
   backup_keep_count: int(0,10000)
   export_key_b64: password
+  device_control_enabled: bool

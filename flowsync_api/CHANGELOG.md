@@ -1,3 +1,12 @@
+# FlowSync API 0.6.0
+
+- **Run `migration_003.sql` on the `flowsync` database before updating** (adds two tables for device commands and their evidence; safe to run twice and while 0.4.1 is running).
+- Reads the state of the four water pumps from Home Assistant.
+- Adds device commands, off by default. Nothing is sent unless the owner turns on the `device_control_enabled` option **and** an administrator enables each command in the app. Leave both off.
+- Includes the 0.5.0 backup and export options below. Existing options are unchanged.
+
+Upgrade from 0.4.1 rehearsed with disposable data on PostgreSQL 18. Device commands have only been exercised against a simulated Home Assistant.
+
 # FlowSync API 0.5.0 — local review candidate
 
 - Adds options for encrypted backups and the administrator export key. All are off by default and existing options are unchanged.
